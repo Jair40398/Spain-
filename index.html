@@ -235,7 +235,8 @@
       </div>
       <input class="full" type="file" id="importFile" accept="application/json" hidden>
     </div>
-    <p class="hint">Los datos se guardan solo en este navegador. Descarga una copia de vez en cuando para no perderlos si borras los datos del navegador.</p>
+    <p class="hint" id="syncStatus" role="status">Conectando…</p>
+    <p class="hint">Tus datos se guardan en este dispositivo y se respaldan en la nube. Aun así, descarga una copia de vez en cuando.</p>
     <p class="hint">Precios actualizados (dic 2026): 2 maletas de viaje 23 kg Royal Negro Dukap: S/ 398 (antes S/ 796) y 2 maletas de cabina 10 kg Trend Negro InUSA: S/ 298 (antes S/ 596), ambas en oferta 50% OFF.</p>
   </section>
 </main>
@@ -247,6 +248,7 @@
   <button type="button" role="tab" data-go="ajustes" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h10M18 8h2M4 16h2M10 16h10"/><circle cx="16" cy="8" r="2"/><circle cx="8" cy="16" r="2"/></svg>Ajustes</button>
 </nav>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 <script>
 (function(){
   var KEY = 'ahorro-madrid-v2';
@@ -269,7 +271,7 @@
   var state = load();
   // Migrar datos anteriores sin perder depósitos ni ajustes personalizados.
   if(!state.items.some(function(i){return i.id==='bag'}) || !('goal' in state)) state = clone(DEFAULTS);
-  (function migrateLuggage(){
+  function migrateLuggage(){
     var bag23 = state.items.find(function(i){ return i.id==='bag'; });
     var bag10 = state.items.find(function(i){ return i.id==='bag10'; });
     if(bag23){
@@ -286,8 +288,12 @@
       bag10.emoji = bag10.emoji || '🧳';
     }
     if(state.goal === 5432.55) state.goal = 5780.55;
+    // ids únicos (los datos por defecto traían bag10 dos veces)
+    var seen = {};
+    state.items = state.items.filter(function(i){ if(seen[i.id]) return false; seen[i.id] = true; return true; });
     save();
-  })();
+  }
+  migrateLuggage();
 
   function todayStr(){
     var d = new Date();
@@ -306,6 +312,129 @@
     try{ localStorage.setItem(KEY, JSON.stringify(state)); }
     catch(e){ say('No se pudo guardar en este navegador. Descarga una copia desde Ajustes.'); }
   }
+  /* ── Supabase: respaldo en la nube ──
+     Cada acción se guarda primero en este dispositivo y luego se envía a Supabase.
+     Si no hay internet, queda en cola y se envía al volver. */
+  var SUPABASE_URL = 'https://vpmjzhghiiasoixuyxbk.supabase.co';
+  var SUPABASE_KEY = 'sb_publishable_aUs7z01hCoy0jlIfRIx4zQ_fYAq4aDJ';
+  var QKEY = 'ahorro-madrid-queue', MKEY = 'ahorro-madrid-migrated-';
+  var IMG = {};
+  DEFAULTS.items.forEach(function(i){ if(i.img && !IMG[i.id]) IMG[i.id] = i.img; });
+  var sb = null, cloud = { ready:false, uid:null }, flushing = false;
+  try{
+    if(window.supabase && SUPABASE_URL.indexOf('TU-PROYECTO') < 0)
+      sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  }catch(e){ sb = null; }
+
+  function uuid(){
+    if(window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c){
+      var r = Math.random()*16|0; return (c==='x' ? r : (r&0x3|0x8)).toString(16);
+    });
+  }
+  function isUuid(s){ return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s); }
+  function setSync(t){ var el = document.getElementById('syncStatus'); if(el) el.textContent = t; }
+  function qLoad(){ try{ return JSON.parse(localStorage.getItem(QKEY) || '[]'); }catch(e){ return []; } }
+  function qSave(q){ try{ localStorage.setItem(QKEY, JSON.stringify(q)); }catch(e){} }
+  function enqueue(op){
+    if(!sb) return;
+    op.k = uuid();
+    var q = qLoad();
+    if(op.t === 'settings') q = q.filter(function(x){ return x.t !== 'settings'; });
+    q.push(op); qSave(q);
+    flush();
+  }
+  function settingsSnapshot(){
+    return { goal: state.goal, deadline: state.deadline, start: state.start, items: clone(state.items) };
+  }
+  async function pushSettings(s){
+    var a = await sb.from('settings').upsert({ user_id: cloud.uid, goal: s.goal, deadline: s.deadline, start_date: s.start });
+    if(a.error) return a;
+    var rows = s.items.map(function(it, i){
+      return { user_id: cloud.uid, id: it.id, name: it.name, amount: it.amount,
+               old_amount: it.old == null ? null : it.old, emoji: it.emoji || null, sort_order: i + 1 };
+    });
+    return sb.from('items').upsert(rows, { onConflict: 'user_id,id' });
+  }
+  async function flush(){
+    if(!sb || !cloud.ready || flushing) return;
+    flushing = true;
+    try{
+      var q;
+      while((q = qLoad()).length){
+        var op = q[0], r;
+        if(op.t === 'ins') r = await sb.from('deposits').upsert({ id: op.d.id, amount: op.d.amount, date: op.d.date, note: op.d.note || '' });
+        else if(op.t === 'del') r = await sb.from('deposits').delete().eq('id', op.id);
+        else if(op.t === 'settings') r = await pushSettings(op.s);
+        else if(op.t === 'reset') r = await sb.rpc('reset_my_data');
+        if(r && r.error) throw r.error;
+        qSave(qLoad().filter(function(x){ return x.k !== op.k; }));
+      }
+      setSync('Guardado en la nube ✓');
+    }catch(e){
+      setSync('Sin conexión: se enviará cuando vuelva internet.');
+    }
+    flushing = false;
+  }
+  async function pull(){
+    var r = await Promise.all([
+      sb.from('settings').select('*').maybeSingle(),
+      sb.from('items').select('*').order('sort_order'),
+      sb.from('deposits').select('*').order('date', { ascending:false })
+    ]);
+    for(var i=0;i<r.length;i++) if(r[i].error) throw r[i].error;
+    if(!r[0].data) return;
+    var s0 = r[0].data;
+    state = {
+      goal: +s0.goal, deadline: s0.deadline, start: s0.start_date,
+      items: r[1].data.map(function(it){
+        var o = { id: it.id, name: it.name, amount: +it.amount, img: IMG[it.id] || null, emoji: it.emoji || undefined };
+        if(it.old_amount != null) o.old = +it.old_amount;
+        return o;
+      }),
+      deposits: r[2].data.map(function(d){ return { id: d.id, amount: +d.amount, date: d.date, note: d.note || '' }; })
+    };
+    save(); render();
+  }
+  async function cloudInit(){
+    if(!sb){ setSync('Solo en este dispositivo (falta la URL de Supabase en el código).'); return; }
+    setSync('Conectando…');
+    try{
+      var ses = await sb.auth.getSession();
+      var session = ses.data && ses.data.session;
+      if(!session){
+        var a = await sb.auth.signInAnonymously();
+        if(a.error) throw a.error;
+        session = a.data.session;
+      }
+      cloud.uid = session.user.id;
+      var en = await sb.rpc('ensure_my_data');
+      if(en.error) throw en.error;
+      cloud.ready = true;
+      // Primera vez en este dispositivo: subir lo que ya había en localStorage
+      if(!localStorage.getItem(MKEY + cloud.uid)){
+        var rc = await sb.from('deposits').select('id', { count:'exact', head:true });
+        if(rc.error) throw rc.error;
+        if(rc.count === 0 && state.deposits.length > 0){
+          state.deposits.forEach(function(d){
+            if(!isUuid(d.id)) d.id = uuid();
+            enqueue({ t:'ins', d:d });
+          });
+          enqueue({ t:'settings', s: settingsSnapshot() });
+          save();
+        }
+        try{ localStorage.setItem(MKEY + cloud.uid, '1'); }catch(e){}
+      }
+      await flush();
+      if(qLoad().length === 0) await pull();
+      setSync('Guardado en la nube ✓');
+    }catch(e){
+      cloud.ready = cloud.ready && !!cloud.uid;
+      setSync('No se pudo conectar con la nube: ' + (e && e.message ? e.message : 'error') + '. Tus datos siguen en este dispositivo.');
+    }
+  }
+  addEventListener('online', function(){ if(sb && !cloud.ready) cloudInit(); else flush(); });
+
   function money(n){
     return 'S/ ' + Number(n||0).toLocaleString('es-PE',{minimumFractionDigits:0, maximumFractionDigits:2});
   }
@@ -481,14 +610,16 @@
     var date = $('dDate').value || todayStr();
     if(!(amt > 0)){ say('Escribe un monto mayor que cero.'); $('dAmount').focus(); return; }
     buzz();
-    state.deposits.push({ id: Date.now().toString(36)+Math.random().toString(36).slice(2,6), amount: Math.round(amt*100)/100, date: date, note: $('dNote').value.trim() });
+    state.deposits.push({ id: uuid(), amount: Math.round(amt*100)/100, date: date, note: $('dNote').value.trim() });
     save();
     $('dAmount').value=''; $('dNote').value=''; $('dDate').value = todayStr();
     var added = state.deposits[state.deposits.length-1];
+    enqueue({ t:'ins', d:added });
     say('');
     render();
     toast('Depósito agregado: ' + money(amt), function(){
       state.deposits = state.deposits.filter(function(d){ return d.id !== added.id; });
+      enqueue({ t:'del', id:added.id });
       save(); render();
     });
   });
@@ -498,6 +629,7 @@
     if(!id) return;
     if(!confirm('¿Eliminar este depósito?')) return;
     state.deposits = state.deposits.filter(function(d){ return d.id !== id; });
+    enqueue({ t:'del', id:id });
     save(); say('Depósito eliminado.'); render();
   });
 
@@ -512,7 +644,7 @@
     setItem('pass',   parseFloat($('iPass').value)||0);
     setItem('bag',    parseFloat($('iBag').value)||0);
     setItem('bag10',  parseFloat($('iBag10').value)||0);
-    save(); say('Ajustes guardados.'); buzz(); render();
+    save(); enqueue({ t:'settings', s: settingsSnapshot() }); say('Ajustes guardados.'); buzz(); render();
   });
 
   $('exportBtn').addEventListener('click', function(){
@@ -531,7 +663,12 @@
       try{
         var s = JSON.parse(r.result);
         if(!s || !s.items || !s.deposits) throw new Error('formato');
-        state = s; save(); render(); say('Copia cargada.');
+        s.deposits = s.deposits.map(function(d){ return { id: uuid(), amount: Math.round((+d.amount)*100)/100, date: String(d.date||''), note: String(d.note||'').slice(0,300) }; })
+          .filter(function(d){ return d.amount > 0 && /^\d{4}-\d{2}-\d{2}$/.test(d.date); });
+        state = s; migrateLuggage(); save(); render(); say('Copia cargada.');
+        enqueue({ t:'reset' });
+        state.deposits.forEach(function(d){ enqueue({ t:'ins', d:d }); });
+        enqueue({ t:'settings', s: settingsSnapshot() });
       }catch(err){ say('Ese archivo no es una copia válida.'); }
     };
     r.readAsText(f);
@@ -539,7 +676,7 @@
   });
   $('resetBtn').addEventListener('click', function(){
     if(!confirm('Esto borra todos los depósitos y ajustes. ¿Continuar?')) return;
-    state = clone(DEFAULTS); save(); say('Todo borrado.'); prevDone = {}; render();
+    state = clone(DEFAULTS); migrateLuggage(); save(); enqueue({ t:'reset' }); say('Todo borrado.'); prevDone = {}; render();
   });
 
   function stats(){
@@ -601,6 +738,7 @@
 
   render();
   showTab(location.hash.replace('#',''));
+  cloudInit();
 })();
 </script>
 </body>
