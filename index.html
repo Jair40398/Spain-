@@ -55,6 +55,8 @@
   section{background:var(--surface); border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:14px}
   h2{font-size:1.1rem; margin:0 0 12px; font-weight:700}
   .grid{display:grid; grid-template-columns:1fr 1fr; gap:1px; margin-top:4px; background:var(--line); border:1px solid var(--line); border-radius:12px; overflow:hidden}
+  .stat:has(#perMonth),.stat:has(#weeksLeft),section:has(#sim){display:none}
+  section[data-tab="resumen"] .grid{grid-template-columns:1fr}
   .stat{background:var(--surface); padding:12px 14px}
   .stat b{display:block; font-size:1.3rem; font-variant-numeric:tabular-nums; letter-spacing:-.01em}
   .stat span{font-size:.78rem; color:var(--muted)}
@@ -152,7 +154,7 @@
   </header>
 
   <section data-tab="resumen">
-    <h2>Tu ritmo</h2>
+    <h2>Tu plan de ahorro</h2>
     <div class="grid">
       <div class="stat"><b id="missing">–</b><span>Falta ahorrar</span></div>
       <div class="stat"><b id="perWeek">–</b><span>Por semana</span></div>
@@ -160,6 +162,7 @@
       <div class="stat"><b id="weeksLeft">–</b><span>Semanas que quedan</span></div>
     </div>
     <div class="pace" id="pace"></div>
+    <p class="hint">Registra cada aporte en «Depósitos». El avance se reparte primero entre los gastos prioritarios.</p>
   </section>
 
   <section data-tab="resumen">
