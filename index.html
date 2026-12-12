@@ -147,6 +147,7 @@
 
   #confetti{position:fixed; inset:0; pointer-events:none; z-index:9}
   [data-tab][hidden]{display:none}
+  [hidden]{display:none !important}
   section[data-tab]{animation:fadeup .35s ease both}
   @keyframes fadeup{from{opacity:0; transform:translateY(10px)} to{opacity:1; transform:none}}
   @media (prefers-reduced-motion: reduce){
@@ -205,6 +206,7 @@
     <div class="form">
       <div><label for="dAmount">Monto (S/)</label><input id="dAmount" type="number" inputmode="decimal" min="0" step="0.01" placeholder="149"></div>
       <div><label for="dDate">Fecha</label><input id="dDate" type="date"></div>
+      <div class="full"><label for="dAuthor">Tu nombre (opcional)</label><input id="dAuthor" type="text" maxlength="40" placeholder="Para que se sepa quién aportó"></div>
       <div class="full"><label for="dNote">Nota (opcional)</label><input id="dNote" type="text" placeholder="Pago de cliente, sueldo, marcianos…"></div>
       <div class="full"><button id="addBtn" type="button">Agregar depósito</button></div>
     </div>
@@ -218,7 +220,12 @@
 
   <section data-tab="ajustes">
     <h2>Ajustes</h2>
-    <div class="form">
+    <div class="form" id="adminGate" hidden>
+      <div class="full"><label for="adminCode">Administrador: clave</label><input id="adminCode" type="password" autocomplete="off" placeholder="Solo para quien administra la meta"></div>
+      <div class="full"><button class="ghost small" id="adminBtn" type="button">Entrar como administrador</button></div>
+    </div>
+    <p class="hint" id="adminOn" hidden>Eres administrador ✓ Puedes cambiar la meta, la fecha y los precios, y borrar cualquier aporte.</p>
+    <div class="form" id="adminForm" hidden>
       <div><label for="sGoal">Meta total (S/)</label><input id="sGoal" type="number" inputmode="decimal" min="0" step="0.01"></div>
       <div><label for="sDeadline">Fecha límite</label><input id="sDeadline" type="date"></div>
       <div><label for="sStart">Fecha de inicio</label><input id="sStart" type="date"></div>
@@ -236,7 +243,7 @@
       <input class="full" type="file" id="importFile" accept="application/json" hidden>
     </div>
     <p class="hint" id="syncStatus" role="status">Conectando…</p>
-    <p class="hint">Tus datos se guardan en este dispositivo y se respaldan en la nube. Aun así, descarga una copia de vez en cuando.</p>
+    <p class="hint">Esta página es pública: cualquiera con el enlace ve el avance y puede agregar aportes. Solo el administrador cambia la meta y los precios.</p>
     <p class="hint">Precios actualizados (dic 2026): 2 maletas de viaje 23 kg Royal Negro Dukap: S/ 398 (antes S/ 796) y 2 maletas de cabina 10 kg Trend Negro InUSA: S/ 298 (antes S/ 596), ambas en oferta 50% OFF.</p>
   </section>
 </main>
@@ -248,7 +255,7 @@
   <button type="button" role="tab" data-go="ajustes" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h10M18 8h2M4 16h2M10 16h10"/><circle cx="16" cy="8" r="2"/><circle cx="8" cy="16" r="2"/></svg>Ajustes</button>
 </nav>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/dist/umd/supabase.js"></script>
 <script>
 (function(){
   var KEY = 'ahorro-madrid-v2';
@@ -312,15 +319,16 @@
     try{ localStorage.setItem(KEY, JSON.stringify(state)); }
     catch(e){ say('No se pudo guardar en este navegador. Descarga una copia desde Ajustes.'); }
   }
-  /* ── Supabase: respaldo en la nube ──
-     Cada acción se guarda primero en este dispositivo y luego se envía a Supabase.
-     Si no hay internet, queda en cola y se envía al volver. */
+  /* ── Supabase: tablero compartido ──
+     Todos ven los aportes y pueden agregar. Solo el administrador cambia la meta y los precios.
+     Cada acción se guarda primero en este dispositivo y luego se envía a Supabase;
+     sin internet queda en cola y se envía al volver. */
   var SUPABASE_URL = 'https://vpmjzhghiiasoixuyxbk.supabase.co';
   var SUPABASE_KEY = 'sb_publishable_aUs7z01hCoy0jlIfRIx4zQ_fYAq4aDJ';
-  var QKEY = 'ahorro-madrid-queue', MKEY = 'ahorro-madrid-migrated-';
+  var QKEY = 'ahorro-madrid-queue', NKEY = 'ahorro-madrid-nombre', MKEY = 'ahorro-madrid-subido-v2', BKEY = 'ahorro-madrid-respaldo-local';
   var IMG = {};
   DEFAULTS.items.forEach(function(i){ if(i.img && !IMG[i.id]) IMG[i.id] = i.img; });
-  var sb = null, cloud = { ready:false, uid:null }, flushing = false;
+  var sb = null, cloud = { ready:false, uid:null, admin:false }, flushing = false, pullT = null, pulledOnce = false;
   try{
     if(window.supabase && SUPABASE_URL.indexOf('TU-PROYECTO') < 0)
       sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
@@ -347,40 +355,96 @@
   function settingsSnapshot(){
     return { goal: state.goal, deadline: state.deadline, start: state.start, items: clone(state.items) };
   }
+  // Un error con código de la base (permiso, regla) no mejora reintentando; uno de red sí.
+  function permanent(e){ return !!(e && e.code && !/^PGRST30|^(08|57|53)/.test(String(e.code))); }
+
+  // Sesión anónima: solo se crea cuando hace falta (agregar un aporte o entrar como admin)
+  async function ensureSession(){
+    if(cloud.uid) return true;
+    try{
+      var g = await sb.auth.getSession();
+      var ses = g.data && g.data.session;
+      if(!ses){
+        var a = await sb.auth.signInAnonymously();
+        if(a.error) throw a.error;
+        ses = a.data.session;
+      }
+      cloud.uid = ses.user.id;
+      return true;
+    }catch(e){ return false; }
+  }
+  async function checkAdmin(){
+    try{ var r = await sb.rpc('is_admin'); cloud.admin = !!(r && r.data === true); }catch(e){ cloud.admin = false; }
+    applyRole();
+  }
+  function applyRole(){
+    var local = !sb;                                  // sin nube: todo visible, como antes
+    $('adminForm').hidden = !(cloud.admin || local);
+    $('adminGate').hidden = local || cloud.admin;
+    $('adminOn').hidden = !cloud.admin;
+    render();
+  }
+  function canDel(d){ return !sb || cloud.admin || !!(d.u && d.u === cloud.uid); }
+
   async function pushSettings(s){
-    var a = await sb.from('settings').upsert({ user_id: cloud.uid, goal: s.goal, deadline: s.deadline, start_date: s.start });
+    var a = await sb.from('settings').upsert({ id: 1, goal: s.goal, deadline: s.deadline, start_date: s.start });
     if(a.error) return a;
     var rows = s.items.map(function(it, i){
-      return { user_id: cloud.uid, id: it.id, name: it.name, amount: it.amount,
+      return { id: it.id, name: it.name, amount: it.amount,
                old_amount: it.old == null ? null : it.old, emoji: it.emoji || null, sort_order: i + 1 };
     });
-    return sb.from('items').upsert(rows, { onConflict: 'user_id,id' });
+    return sb.from('items').upsert(rows, { onConflict: 'id' });
   }
   async function flush(){
     if(!sb || !cloud.ready || flushing) return;
     flushing = true;
+    var failed = null;
     try{
       var q;
       while((q = qLoad()).length){
         var op = q[0], r;
-        if(op.t === 'ins') r = await sb.from('deposits').upsert({ id: op.d.id, amount: op.d.amount, date: op.d.date, note: op.d.note || '' });
+        if(op.t === 'ins'){
+          await ensureSession();
+          r = await sb.from('deposits').insert({ id: op.d.id, amount: op.d.amount, date: op.d.date, note: op.d.note || '', author: op.d.author || '' });
+          if(r.error && r.error.code === '23505') r = { error:null };   // ya estaba subido
+        }
         else if(op.t === 'del') r = await sb.from('deposits').delete().eq('id', op.id);
         else if(op.t === 'settings') r = await pushSettings(op.s);
-        else if(op.t === 'reset') r = await sb.rpc('reset_my_data');
-        if(r && r.error) throw r.error;
+        else if(op.t === 'reset') r = await sb.rpc('reset_all_data');
+        if(r && r.error){
+          if(permanent(r.error)){ failed = r.error; qSave(qLoad().filter(function(x){ return x.k !== op.k; })); continue; }
+          throw r.error;
+        }
         qSave(qLoad().filter(function(x){ return x.k !== op.k; }));
       }
-      setSync('Guardado en la nube ✓');
+      setSync(failed ? 'No se pudo guardar un cambio: ' + failed.message : 'Conectado · todos ven estos datos ✓');
+      schedulePull(failed ? 0 : 600);
     }catch(e){
       setSync('Sin conexión: se enviará cuando vuelva internet.');
     }
     flushing = false;
   }
+  function schedulePull(ms){
+    clearTimeout(pullT);
+    pullT = setTimeout(function(){
+      if(sb && cloud.ready && !flushing && qLoad().length === 0) pull().catch(function(){});
+    }, ms);
+  }
+  // Evita confeti repetido por cosas que ya estaban completas al abrir
+  function markDone(){
+    var left = state.deposits.reduce(function(a,d){ return a + d.amount; }, 0), all = true;
+    state.items.forEach(function(it){
+      if(!(it.amount > 0)) return;
+      var covered = Math.min(Math.max(left,0), it.amount); left -= it.amount;
+      if(covered >= it.amount - 0.005 && covered > 0) prevDone[it.id] = true; else all = false;
+    });
+    if(all && state.deposits.length && left >= -0.005) prevDone.__goal = true;
+  }
   async function pull(){
     var r = await Promise.all([
-      sb.from('settings').select('*').maybeSingle(),
+      sb.from('settings').select('*').eq('id', 1).maybeSingle(),
       sb.from('items').select('*').order('sort_order'),
-      sb.from('deposits').select('*').order('date', { ascending:false })
+      sb.from('deposits').select('*').order('date', { ascending:false }).order('created_at', { ascending:false })
     ]);
     for(var i=0;i<r.length;i++) if(r[i].error) throw r[i].error;
     if(!r[0].data) return;
@@ -392,48 +456,56 @@
         if(it.old_amount != null) o.old = +it.old_amount;
         return o;
       }),
-      deposits: r[2].data.map(function(d){ return { id: d.id, amount: +d.amount, date: d.date, note: d.note || '' }; })
+      deposits: r[2].data.map(function(d){
+        return { id: d.id, amount: +d.amount, date: d.date, note: d.note || '', author: d.author || '', u: d.user_id || null };
+      })
     };
+    if(!pulledOnce){ pulledOnce = true; markDone(); }
     save(); render();
   }
+  function subscribe(){
+    try{
+      var ch = sb.channel('ahorro-madrid');
+      ['deposits','settings','items'].forEach(function(t){
+        ch.on('postgres_changes', { event:'*', schema:'public', table:t }, function(){ schedulePull(400); });
+      });
+      ch.subscribe();
+    }catch(e){}
+  }
   async function cloudInit(){
-    if(!sb){ setSync('Solo en este dispositivo (falta la URL de Supabase en el código).'); return; }
+    if(!sb){ setSync('Solo en este dispositivo (la nube no está conectada).'); applyRole(); return; }
     setSync('Conectando…');
     try{
-      var ses = await sb.auth.getSession();
-      var session = ses.data && ses.data.session;
-      if(!session){
-        var a = await sb.auth.signInAnonymously();
-        if(a.error) throw a.error;
-        session = a.data.session;
-      }
-      cloud.uid = session.user.id;
-      var en = await sb.rpc('ensure_my_data');
-      if(en.error) throw en.error;
+      var g = await sb.auth.getSession();
+      if(g.data && g.data.session) cloud.uid = g.data.session.user.id;
       cloud.ready = true;
-      // Primera vez en este dispositivo: subir lo que ya había en localStorage
-      if(!localStorage.getItem(MKEY + cloud.uid)){
+      if(cloud.uid) await checkAdmin(); else applyRole();
+      // Aportes que ya tenías guardados solo en este teléfono: subirlos si la nube está vacía
+      if(!localStorage.getItem(MKEY)){
         var rc = await sb.from('deposits').select('id', { count:'exact', head:true });
         if(rc.error) throw rc.error;
         if(rc.count === 0 && state.deposits.length > 0){
+          try{ localStorage.setItem(BKEY, JSON.stringify(state)); }catch(e){}
           state.deposits.forEach(function(d){
             if(!isUuid(d.id)) d.id = uuid();
+            d.author = d.author || '';
             enqueue({ t:'ins', d:d });
           });
-          enqueue({ t:'settings', s: settingsSnapshot() });
           save();
         }
-        try{ localStorage.setItem(MKEY + cloud.uid, '1'); }catch(e){}
+        try{ localStorage.setItem(MKEY, '1'); }catch(e){}
       }
       await flush();
       if(qLoad().length === 0) await pull();
-      setSync('Guardado en la nube ✓');
+      setSync('Conectado · todos ven estos datos ✓');
+      subscribe();
     }catch(e){
-      cloud.ready = cloud.ready && !!cloud.uid;
-      setSync('No se pudo conectar con la nube: ' + (e && e.message ? e.message : 'error') + '. Tus datos siguen en este dispositivo.');
+      setSync('No se pudo conectar con la nube: ' + (e && e.message ? e.message : 'error') + '. Se muestran los datos de este dispositivo.');
     }
   }
   addEventListener('online', function(){ if(sb && !cloud.ready) cloudInit(); else flush(); });
+  document.addEventListener('visibilitychange', function(){ if(!document.hidden && sb && cloud.ready) schedulePull(0); });
+  setInterval(function(){ if(!document.hidden && sb && cloud.ready) schedulePull(0); }, 45000);
 
   function money(n){
     return 'S/ ' + Number(n||0).toLocaleString('es-PE',{minimumFractionDigits:0, maximumFractionDigits:2});
@@ -577,8 +649,8 @@
     var list = state.deposits.slice().sort(function(a,b){ return a.date < b.date ? 1 : -1; });
     $('list').innerHTML = list.length ? list.map(function(d){
       return '<div class="dep"><div><div class="amt">'+money(d.amount)+'</div>' +
-        '<div class="note">'+formatDate(d.date)+(d.note?' · '+esc(d.note):'')+'</div></div>' +
-        '<button class="ghost small danger" type="button" data-del="'+d.id+'" aria-label="Eliminar depósito de '+money(d.amount)+'">Eliminar</button></div>';
+        '<div class="note">'+formatDate(d.date)+(d.author?' · '+esc(d.author):'')+(d.note?' · '+esc(d.note):'')+'</div></div>' +
+        (canDel(d) ? '<button class="ghost small danger" type="button" data-del="'+d.id+'" aria-label="Eliminar depósito de '+money(d.amount)+'">Eliminar</button>' : '') + '</div>';
     }).join('') : '<div class="empty">Todavía no hay depósitos. Agrega el primero arriba.</div>';
 
     $('sGoal').value = state.goal;
@@ -604,13 +676,16 @@
   }
 
   $('dDate').value = todayStr();
+  try{ $('dAuthor').value = localStorage.getItem(NKEY) || ''; }catch(e){}
 
   $('addBtn').addEventListener('click', function(){
     var amt = parseFloat($('dAmount').value);
     var date = $('dDate').value || todayStr();
     if(!(amt > 0)){ say('Escribe un monto mayor que cero.'); $('dAmount').focus(); return; }
     buzz();
-    state.deposits.push({ id: uuid(), amount: Math.round(amt*100)/100, date: date, note: $('dNote').value.trim() });
+    var who = $('dAuthor').value.trim().slice(0,40);
+    try{ localStorage.setItem(NKEY, who); }catch(e){}
+    state.deposits.push({ id: uuid(), amount: Math.round(amt*100)/100, date: date, note: $('dNote').value.trim().slice(0,300), author: who, u: cloud.uid });
     save();
     $('dAmount').value=''; $('dNote').value=''; $('dDate').value = todayStr();
     var added = state.deposits[state.deposits.length-1];
@@ -663,7 +738,7 @@
       try{
         var s = JSON.parse(r.result);
         if(!s || !s.items || !s.deposits) throw new Error('formato');
-        s.deposits = s.deposits.map(function(d){ return { id: uuid(), amount: Math.round((+d.amount)*100)/100, date: String(d.date||''), note: String(d.note||'').slice(0,300) }; })
+        s.deposits = s.deposits.map(function(d){ return { id: uuid(), amount: Math.round((+d.amount)*100)/100, date: String(d.date||''), note: String(d.note||'').slice(0,300), author: String(d.author||'').slice(0,40) }; })
           .filter(function(d){ return d.amount > 0 && /^\d{4}-\d{2}-\d{2}$/.test(d.date); });
         state = s; migrateLuggage(); save(); render(); say('Copia cargada.');
         enqueue({ t:'reset' });
@@ -677,6 +752,19 @@
   $('resetBtn').addEventListener('click', function(){
     if(!confirm('Esto borra todos los depósitos y ajustes. ¿Continuar?')) return;
     state = clone(DEFAULTS); migrateLuggage(); save(); enqueue({ t:'reset' }); say('Todo borrado.'); prevDone = {}; render();
+  });
+
+  $('adminBtn').addEventListener('click', async function(){
+    var code = $('adminCode').value.trim();
+    if(!code){ say('Escribe la clave de administrador.'); return; }
+    if(!sb){ say('La nube no está conectada.'); return; }
+    say('Verificando…');
+    if(!(await ensureSession())){ say('No se pudo iniciar sesión. Revisa tu internet.'); return; }
+    var r = await sb.rpc('claim_admin', { p_code: code });
+    if(r.error){ say('No se pudo verificar: ' + r.error.message); return; }
+    if(r.data !== true){ say('Clave incorrecta.'); return; }
+    $('adminCode').value = '';
+    cloud.admin = true; applyRole(); say('Listo, eres administrador.'); buzz();
   });
 
   function stats(){
