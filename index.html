@@ -678,6 +678,7 @@
     enqueue({ t:'ins', d:added });
     say('');
     render();
+    setTimeout(confetti, 300);
     toast('Depósito agregado: ' + money(amt), function(){
       state.deposits = state.deposits.filter(function(d){ return d.id !== added.id; });
       enqueue({ t:'del', id:added.id });
